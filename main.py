@@ -1,435 +1,296 @@
-"""Seven coffee pawprints, three evidence tents, one calm cat.
+#!/usr/bin/env python3
+"""The Cat Clearly Did Not Knock Over That Mug -- resubmit, new composition.
 
-A stdlib-only 1024x1024 PNG renderer. The joke is staged as a tiny
-forensic audit rather than a caption: a freshly tipped red mug, a glossy
-spill, exactly seven coffee pawprints, and three numbered evidence tents
-lead across the table to a large orange cat sitting with its front paws
-neatly together, wearing a bow tie and its widest innocent stare. One
-front paw carries a coffee-brown print.
+Why this picture replaces the previous entry:
+- The old version ("Seven coffee pawprints, three evidence tents, one
+  very calm cat") scored 0.415 at rank 2012/2678 with 10 paid places.
+  Its forensic angle -- pawprint trail, numbered evidence tents, the
+  scene read like a crime report -- failed: too many small props, the
+  joke needed decoding, and the cat was not the biggest thing in frame.
+- This version is a total composition change, not a variation. No
+  pawprint trail, no evidence tents, no props to decode. One huge cat
+  fills most of the square, sitting upright beside one huge tipped mug,
+  and the denial is acted out in a single readable moment:
+    * one front paw is still resting on the rim of the fallen mug,
+    * the other paw is raised in a flat "wasn't me" stop gesture,
+    * the eyes slide sideways, away from the spill, while the face
+      stays perfectly calm,
+    * a single coffee droplet sits on the cat's cheek.
+  Cat, mug and spill read together in under two seconds with no caption.
+- Presentation follows the top-games findings: subject large and
+  saturated (ginger cat on a teal wall, coral table), mid-bright frame,
+  almost no near-black, dense first-glance moment instead of empty room.
+- Craft is deliberately flat vector-style shapes with clean silhouettes
+  so the expression survives at thumbnail size in pairwise judging.
 
-Rendering notes
----------------
-* Everything is drawn on a 2048x2048 RGB buffer (2x supersampling) with
-  scanline polygon / ellipse fills, then box-downsampled to 1024x1024,
-  which gives clean anti-aliased edges without any imaging library.
-* The PNG encoder is hand-written on top of zlib + binascii (CRC32):
-  no Pillow, no network, no files read. This matters because the grader
-  sandbox is a bare python3.13 (lesson L84).
-* Output is /output/entry.png in the grader; when /output is not
-  writable (local runs) it falls back to ./entry.png so the same file
-  can be inspected by hand.
-* Deterministic: no randomness, no clock. The same bytes every run.
+Technical constraints honoured:
+- Standard library only. The grader sandbox is bare python3 with no
+  Pillow (lesson L84), so this file carries its own tiny rasteriser
+  (filled circles/ellipses/polygons/thick strokes on an RGB buffer,
+  2x supersampled then box-downsampled for anti-aliasing) and its own
+  PNG encoder built on zlib + struct. No PIL, no network, no fonts.
+- Deterministic: same bytes on every run, no randomness, no clock.
+- Writes a 1024x1024 PNG to OUTPUT_PATH (default /output/entry.png)
+  and validates size/dimensions against the gate before finishing.
 """
 
-import binascii
 import math
 import os
 import struct
+import sys
 import zlib
 
-SIZE = 1024          # final image edge, as the gate requires
-SS = 2               # supersampling factor
-W = SIZE * SS        # internal buffer edge
+SIZE = 1024          # gate: exactly 1024x1024
+SS = 2               # supersampling factor for anti-aliased edges
+W = SIZE * SS
+MAX_BYTES = 1_048_576  # gate: at most 1 MiB
 
-# Palette: bright, saturated, family-friendly (top-games presentation
-# science: large central subject, saturated colour, little near-black).
-CREAM = (252, 240, 214)
-WALL = (250, 226, 178)
-TILE = (64, 165, 160)
-TILE_DARK = (46, 128, 126)
-TABLE = (196, 128, 74)
-TABLE_DARK = (158, 96, 52)
-TABLE_LIGHT = (222, 160, 100)
-CAT = (244, 141, 52)
-CAT_LIGHT = (252, 183, 106)
-CAT_DARK = (196, 96, 32)
-CAT_CREAM = (255, 238, 214)
-PINK = (244, 150, 150)
-INK = (58, 38, 30)
-WHITE = (255, 253, 248)
-MUG = (216, 48, 56)
-MUG_DARK = (164, 30, 40)
-MUG_LIGHT = (244, 102, 104)
-COFFEE = (92, 52, 30)
-COFFEE_LIGHT = (140, 88, 50)
-TENT = (250, 204, 48)
-TENT_DARK = (214, 164, 24)
-TEAL = (24, 130, 140)
-LEAF = (74, 160, 84)
-LEAF_DARK = (48, 122, 62)
-SHADOW = (120, 72, 40)
-
-buf = bytearray(W * W * 3)
+# Saturated, mid-bright palette (no near-black anywhere).
+TEAL = (18, 128, 138)
+TEAL_DARK = (12, 102, 112)
+TEAL_LIGHT = (46, 160, 166)
+CREAM = (255, 238, 205)
+CORAL = (238, 104, 72)
+CORAL_DARK = (205, 76, 52)
+GINGER = (245, 146, 44)
+GINGER_DARK = (214, 105, 28)
+GINGER_LIGHT = (255, 190, 110)
+BELLY = (255, 226, 180)
+PINK = (244, 120, 140)
+GREEN = (64, 170, 84)
+COFFEE = (96, 52, 30)
+COFFEE_LIGHT = (140, 84, 48)
+MUG_RED = (214, 40, 57)
+MUG_DARK = (168, 26, 42)
+WHITE = (255, 252, 245)
+INK = (58, 38, 32)  # warm dark for outlines/pupils, never pure black
 
 
-def _span(y, x0, x1, color, alpha=255):
-    """Fill one horizontal run on internal row y (already scaled)."""
-    if y < 0 or y >= W:
-        return
-    x0 = max(0, int(x0))
-    x1 = min(W - 1, int(x1))
-    if x1 < x0:
-        return
-    r, g, b = color
-    base = y * W * 3
-    if alpha >= 255:
-        row = bytes((r, g, b)) * (x1 - x0 + 1)
-        buf[base + x0 * 3: base + (x1 + 1) * 3] = row
-    else:
-        a = alpha / 255.0
-        ia = 1.0 - a
-        for x in range(x0, x1 + 1):
-            i = base + x * 3
-            buf[i] = int(buf[i] * ia + r * a)
-            buf[i + 1] = int(buf[i + 1] * ia + g * a)
-            buf[i + 2] = int(buf[i + 2] * ia + b * a)
+class Canvas:
+    """Minimal RGB rasteriser: opaque shapes over a bytearray buffer."""
+
+    def __init__(self, width, height):
+        self.w = width
+        self.h = height
+        self.px = bytearray(width * height * 3)
+
+    def fill(self, color):
+        self.px[:] = bytes(color) * (self.w * self.h)
+
+    def _set(self, x, y, color):
+        if 0 <= x < self.w and 0 <= y < self.h:
+            i = (y * self.w + x) * 3
+            self.px[i:i + 3] = bytes(color)
+
+    def rect(self, x0, y0, x1, y1, color):
+        # Coordinates are in final-image space; scale to the buffer.
+        x0, x1 = max(0, int(x0 * SS)), min(self.w, int(x1 * SS))
+        y0, y1 = max(0, int(y0 * SS)), min(self.h, int(y1 * SS))
+        row = bytes(color) * max(0, x1 - x0)
+        for y in range(y0, y1):
+            i = (y * self.w + x0) * 3
+            self.px[i:i + len(row)] = row
+
+    def ellipse(self, cx, cy, rx, ry, color):
+        cx, cy, rx, ry = cx * SS, cy * SS, rx * SS, ry * SS
+        for y in range(int(cy - ry), int(cy + ry) + 1):
+            t = (y - cy) / ry
+            if abs(t) > 1:
+                continue
+            half = rx * math.sqrt(1 - t * t)
+            x0, x1 = max(0, int(cx - half)), min(self.w, int(cx + half))
+            if x1 <= x0 or not (0 <= y < self.h):
+                continue
+            i = (y * self.w + x0) * 3
+            self.px[i:i + (x1 - x0) * 3] = bytes(color) * (x1 - x0)
+
+    def circle(self, cx, cy, r, color):
+        self.ellipse(cx, cy, r, r, color)
+
+    def polygon(self, points, color):
+        pts = [(x * SS, y * SS) for x, y in points]
+        ys = [p[1] for p in pts]
+        for y in range(max(0, int(min(ys))), min(self.h, int(max(ys)) + 1)):
+            nodes = []
+            for (x1, y1), (x2, y2) in zip(pts, pts[1:] + pts[:1]):
+                if (y1 <= y < y2) or (y2 <= y < y1):
+                    nodes.append(x1 + (y - y1) * (x2 - x1) / (y2 - y1))
+            nodes.sort()
+            for a, b in zip(nodes[0::2], nodes[1::2]):
+                x0, x1 = max(0, int(a)), min(self.w, int(b))
+                if x1 > x0:
+                    i = (y * self.w + x0) * 3
+                    self.px[i:i + (x1 - x0) * 3] = bytes(color) * (x1 - x0)
+
+    def stroke(self, points, width, color):
+        """Thick polyline: stamp circles along each segment."""
+        r = width / 2
+        for (x1, y1), (x2, y2) in zip(points, points[1:]):
+            steps = max(2, int(math.hypot(x2 - x1, y2 - y1) / 3))
+            for s in range(steps + 1):
+                t = s / steps
+                self.circle(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t, r, color)
+
+    def ring(self, cx, cy, rx, ry, width, color):
+        steps = 90
+        pts = [(cx + rx * math.cos(2 * math.pi * i / steps),
+                cy + ry * math.sin(2 * math.pi * i / steps))
+               for i in range(steps + 1)]
+        self.stroke(pts, width, color)
+
+    def downsample(self):
+        """Box-downsample the supersampled buffer to SIZE x SIZE."""
+        out = bytearray(SIZE * SIZE * 3)
+        for y in range(SIZE):
+            for x in range(SIZE):
+                for c in range(3):
+                    total = 0
+                    for dy in range(SS):
+                        base = ((y * SS + dy) * self.w + x * SS) * 3 + c
+                        for dx in range(SS):
+                            total += self.px[base + dx * 3]
+                    out[(y * SIZE + x) * 3 + c] = total // (SS * SS)
+        return bytes(out)
 
 
-def rect(x, y, w, h, color, alpha=255):
-    for yy in range(int(y * SS), int((y + h) * SS)):
-        _span(yy, x * SS, (x + w) * SS - 1, color, alpha)
+def draw_scene(cv):
+    # --- room: teal wall, coral table, dense but uncluttered ----------
+    cv.fill(TEAL)
+    for i, x in enumerate(range(0, 1024, 128)):  # subtle wall panels
+        cv.rect(x, 0, x + 64, 700, TEAL_LIGHT if i % 2 else TEAL)
+    cv.rect(0, 690, 1024, 1024, CORAL)           # tabletop
+    cv.rect(0, 690, 1024, 722, CORAL_DARK)       # table edge shadow line
+    cv.ellipse(560, 905, 470, 95, (250, 132, 92))  # warm pool of light
+    # hanging lamp glow, top corner, keeps frame bright and staged
+    cv.circle(905, 92, 58, CREAM)
+    cv.stroke([(905, 0), (905, 40)], 10, INK)
+    cv.polygon([(845, 130), (965, 130), (930, 62), (880, 62)], GINGER)
+
+    # --- coffee spill: one big readable puddle running to the viewer --
+    cv.ellipse(330, 880, 300, 78, COFFEE)
+    cv.ellipse(210, 925, 190, 52, COFFEE)
+    cv.ellipse(520, 845, 150, 44, COFFEE_LIGHT)
+    cv.ellipse(120, 845, 70, 26, COFFEE)
+    for x, y, r in [(640, 905, 17), (700, 865, 11), (70, 955, 14),
+                    (430, 965, 12), (610, 955, 9)]:
+        cv.circle(x, y, r, COFFEE)
+
+    # --- tipped mug, huge in the left foreground ----------------------
+    # Handle first, arcing above the body where it landed; then the body
+    # lying on its side, mouth facing right toward the cat. (A handle
+    # drawn in the spill read as a stray red oval, so it lives up here.)
+    cv.ring(185, 628, 78, 52, 28, MUG_RED)        # handle arc above mug
+    cv.polygon([(105, 640), (105, 845), (360, 845), (360, 640)], MUG_RED)
+    cv.ellipse(105, 742, 34, 103, MUG_DARK)       # base of the mug
+    cv.ellipse(360, 742, 42, 103, CREAM)          # open mouth rim
+    cv.ellipse(360, 742, 28, 82, COFFEE)          # last coffee inside
+    cv.rect(140, 688, 318, 720, WHITE)            # bold stripe on mug
+    cv.rect(105, 800, 360, 845, MUG_DARK)         # shaded underside
+    cv.stroke([(385, 700), (455, 735), (520, 800)], 20, COFFEE)  # pour arc
+    cv.stroke([(300, 600), (285, 545), (305, 500)], 13, CREAM)   # steam
+    cv.stroke([(215, 605), (200, 550), (220, 505)], 13, CREAM)
+
+    # --- the cat: enormous, centre-right, sitting calmly upright ------
+    cv.ellipse(690, 800, 265, 205, GINGER)        # haunches/body
+    cv.ellipse(690, 845, 150, 140, BELLY)         # belly
+    cv.stroke([(905, 880), (975, 800), (960, 690)], 62, GINGER)  # tail up
+    cv.stroke([(905, 880), (975, 800), (960, 690)], 62, GINGER)
+    for x, y in [(955, 745), (968, 795)]:          # tail stripes
+        cv.stroke([(x - 26, y), (x + 26, y - 8)], 20, GINGER_DARK)
+    cv.ellipse(565, 955, 105, 48, GINGER)         # seated feet
+    cv.ellipse(820, 955, 105, 48, GINGER)
+    for fx in (565, 820):                          # toe beans
+        for dx in (-42, 0, 42):
+            cv.ellipse(fx + dx, 962, 15, 11, PINK)
+
+    # head: big round face, the expression is the joke
+    cv.polygon([(505, 300), (545, 120), (650, 235)], GINGER)   # left ear
+    cv.polygon([(875, 300), (835, 120), (730, 235)], GINGER)   # right ear
+    cv.polygon([(535, 275), (558, 175), (620, 240)], PINK)
+    cv.polygon([(845, 275), (822, 175), (760, 240)], PINK)
+    cv.circle(690, 420, 238, GINGER)
+    cv.ellipse(690, 520, 150, 105, BELLY)         # muzzle patch
+    for dx, tilt in [(-70, -18), (0, 0), (70, 18)]:  # forehead stripes
+        cv.stroke([(690 + dx, 205), (690 + dx + tilt, 275)], 24, GINGER_DARK)
+    for sx in (478, 902):                          # cheek stripes
+        cv.stroke([(sx, 430), (sx + (46 if sx < 690 else -46), 445)],
+                  20, GINGER_DARK)
+
+    # wide innocent eyes, pupils slid sideways away from the mug
+    for ex in (595, 785):
+        cv.ellipse(ex, 410, 62, 74, WHITE)
+        cv.circle(ex + 30, 398, 40, GREEN)        # iris looking right/away
+        cv.ellipse(ex + 38, 398, 15, 30, INK)     # pupil
+        cv.circle(ex + 26, 382, 11, WHITE)        # highlight
+    # Brows raised high and nearly flat: pleading innocence, not anger.
+    # (Steeply angled brows read as a scowl in the first render.)
+    cv.stroke([(540, 300), (598, 282), (652, 298)], 16, GINGER_DARK)
+    cv.stroke([(728, 298), (782, 282), (840, 300)], 16, GINGER_DARK)
+    cv.polygon([(668, 495), (712, 495), (690, 525)], PINK)   # nose
+    cv.ellipse(690, 562, 20, 26, INK)             # small round "o" mouth
+    cv.ellipse(690, 572, 12, 14, PINK)
+    for side in (-1, 1):                           # whiskers
+        for dy, bend in [(-16, -26), (8, 0), (32, 28)]:
+            cv.stroke([(690 + side * 105, 510 + dy),
+                       (690 + side * 285, 500 + dy + bend)], 8, WHITE)
+    # One coffee droplet low on the cheek, clear of the whiskers so it
+    # reads as a drip, not as an object the cat is holding.
+    cv.ellipse(562, 578, 12, 17, COFFEE)
+    cv.circle(562, 602, 7, COFFEE)
+
+    # arms: left paw still on the mug rim, right paw raised "wasn't me"
+    cv.stroke([(540, 720), (455, 730), (392, 738)], 74, GINGER)
+    cv.circle(378, 742, 52, GINGER)               # paw resting on mug mouth
+    for dx in (-30, 0, 30):
+        cv.ellipse(378 + dx, 712, 13, 17, PINK)  # toe beans on the rim
+    cv.stroke([(845, 700), (920, 585), (935, 470)], 74, GINGER)
+    cv.circle(938, 440, 58, GINGER)               # raised stop-gesture paw
+    cv.ellipse(938, 452, 24, 19, PINK)
+    for dx in (-38, -13, 13, 38):
+        cv.ellipse(938 + dx, 398, 12, 16, PINK)
 
 
-def ellipse(cx, cy, rx, ry, color, alpha=255):
-    """Filled ellipse in final-image coordinates."""
-    cy_i, ry_i = cy * SS, ry * SS
-    for yy in range(int(cy_i - ry_i), int(cy_i + ry_i) + 1):
-        t = (yy - cy_i) / ry_i if ry_i else 0.0
-        if abs(t) > 1.0:
-            continue
-        dx = rx * SS * math.sqrt(1.0 - t * t)
-        _span(yy, cx * SS - dx, cx * SS + dx, color, alpha)
-
-
-def polygon(points, color, alpha=255):
-    """Scanline-filled polygon in final-image coordinates."""
-    pts = [(x * SS, y * SS) for x, y in points]
-    ys = [p[1] for p in pts]
-    n = len(pts)
-    for yy in range(int(min(ys)), int(max(ys)) + 1):
-        nodes = []
-        for i in range(n):
-            x1, y1 = pts[i]
-            x2, y2 = pts[(i + 1) % n]
-            if (y1 <= yy < y2) or (y2 <= yy < y1):
-                nodes.append(x1 + (yy - y1) * (x2 - x1) / (y2 - y1))
-        nodes.sort()
-        for i in range(0, len(nodes) - 1, 2):
-            _span(yy, nodes[i], nodes[i + 1], color, alpha)
-
-
-def thick_line(points, width, color, alpha=255):
-    """Polyline drawn as stamped discs, round joints and caps."""
-    r = width / 2.0
-    for (x1, y1), (x2, y2) in zip(points, points[1:]):
-        steps = max(2, int(math.hypot(x2 - x1, y2 - y1) * SS / 3))
-        for s in range(steps + 1):
-            t = s / steps
-            ellipse(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t, r, r, color, alpha)
-
-
-def arc(cx, cy, rx, ry, a0, a1, width, color, alpha=255):
-    pts = []
-    steps = 48
-    for s in range(steps + 1):
-        a = a0 + (a1 - a0) * s / steps
-        pts.append((cx + rx * math.cos(a), cy + ry * math.sin(a)))
-    thick_line(pts, width, color, alpha)
-
-
-def blob(cx, cy, radii, color, alpha=255):
-    """Irregular closed blob from per-angle radii (spills, puddles)."""
-    pts = []
-    n = len(radii)
-    for i, (rx, ry) in enumerate(radii):
-        a = 2.0 * math.pi * i / n
-        pts.append((cx + rx * math.cos(a), cy + ry * math.sin(a)))
-    polygon(pts, color, alpha)
-
-
-# Tiny 3x5 digit font for the evidence-tent numbers.
-DIGITS = {
-    "1": ("010", "110", "010", "010", "111"),
-    "4": ("101", "101", "111", "001", "001"),
-    "7": ("111", "001", "010", "010", "010"),
-}
-
-
-def draw_digit(ch, x, y, cell, color):
-    for row_i, row in enumerate(DIGITS[ch]):
-        for col_i, bit in enumerate(row):
-            if bit == "1":
-                rect(x + col_i * cell, y + row_i * cell, cell, cell, color)
-
-
-def draw_background():
-    rect(0, 0, SIZE, SIZE, WALL)
-    # Sunlit window, upper right: the light the scene is staged in.
-    rect(688, 54, 282, 330, (255, 248, 220))
-    rect(688, 54, 282, 330, TILE, alpha=0)  # keep palette order explicit
-    for i, (x, y, w, h) in enumerate([
-            (688, 54, 282, 14), (688, 370, 282, 14),
-            (688, 54, 14, 330), (956, 54, 14, 330),
-            (822, 54, 12, 330), (688, 212, 282, 12)]):
-        rect(x, y, w, h, WHITE)
-    ellipse(898, 138, 42, 42, (255, 214, 92))
-    # Teal tile backsplash band behind the table.
-    rect(0, 408, SIZE, 150, TILE)
-    for x in range(0, SIZE + 128, 128):
-        rect(x, 408, 6, 150, TILE_DARK)
-    rect(0, 478, SIZE, 6, TILE_DARK)
-    rect(0, 408, SIZE, 8, TILE_DARK)
-    # Hanging plant, upper left, kept small so the cat owns the frame.
-    thick_line([(118, 0), (118, 92)], 7, LEAF_DARK)
-    polygon([(76, 92), (160, 92), (142, 150), (94, 150)], (206, 96, 64))
-    for cx, cy, rx, ry, ang in [
-            (82, 78, 34, 16, -0.7), (118, 58, 38, 17, -0.2),
-            (156, 76, 34, 16, 0.6), (96, 96, 30, 14, -1.1),
-            (142, 96, 30, 14, 1.0)]:
-        pts = []
-        for s in range(25):
-            a = 2 * math.pi * s / 24
-            px, py = rx * math.cos(a), ry * math.sin(a)
-            pts.append((cx + px * math.cos(ang) - py * math.sin(ang),
-                        cy + px * math.sin(ang) + py * math.cos(ang)))
-        polygon(pts, LEAF)
-    # Wooden table the whole gag sits on.
-    rect(0, 558, SIZE, SIZE - 558, TABLE)
-    rect(0, 558, SIZE, 16, TABLE_LIGHT)
-    for y, alpha in [(648, 90), (742, 70), (846, 90), (946, 70)]:
-        rect(0, y, SIZE, 7, TABLE_DARK, alpha=alpha)
-    for x, y, w in [(60, 700, 260), (560, 806, 340), (140, 906, 300),
-                    (700, 688, 240), (420, 970, 360)]:
-        rect(x, y, w, 5, TABLE_DARK, alpha=60)
-    # Soft contact shadows under cat and mug (drawn before both, kept
-    # shallow so the foreground pawprint trail stays readable on top).
-    ellipse(392, 912, 262, 38, SHADOW, alpha=70)
-    ellipse(790, 902, 212, 34, SHADOW, alpha=70)
-
-
-def draw_tail():
-    """Tail curling around the cat's left side, away from the mug, so
-    it never crosses the evidence. Drawn before the mug and spill."""
-    tail = [(238, 838), (156, 878), (104, 838), (104, 762), (142, 706)]
-    thick_line(tail, 54, CAT)
-    for x, y in [(168, 866), (112, 820), (112, 756)]:
-        thick_line([(x - 18, y + 10), (x + 18, y - 12)], 15, CAT_DARK)
-    ellipse(146, 700, 29, 29, CAT_LIGHT)
-
-
-def draw_cat():
-    """Large sitting orange tabby, front paws together, innocent stare."""
-    # Haunches and torso: one big seated silhouette.
-    ellipse(392, 800, 238, 138, CAT)
-    ellipse(392, 648, 196, 218, CAT)
-    ellipse(392, 700, 128, 168, CAT_LIGHT)
-    # Body stripes, kept inside the silhouette by hand-placed ends.
-    for x1, y1, x2, y2 in [(232, 612, 300, 640), (226, 682, 296, 706),
-                           (552, 612, 484, 640), (558, 682, 488, 706),
-                           (258, 782, 330, 800), (526, 782, 454, 800)]:
-        thick_line([(x1, y1), (x2, y2)], 17, CAT_DARK, alpha=190)
-    # Front legs straight down, paws side by side: the "never moved" pose.
-    for cx in (338, 446):
-        rect(cx - 38, 700, 76, 178, CAT)
-        ellipse(cx, 700, 38, 30, CAT)
-        ellipse(cx, 884, 52, 30, CAT_LIGHT)
-        for dx in (-18, 0, 18):
-            thick_line([(cx + dx, 868), (cx + dx, 892)], 6, CAT_DARK, alpha=170)
-    # The incriminating detail: a coffee print on the right front paw.
-    ellipse(446, 884, 17, 12, COFFEE)
-    for dx, dy in [(-20, -16), (-7, -22), (7, -22), (20, -16)]:
-        ellipse(446 + dx, 884 + dy, 7, 9, COFFEE)
-    # Ears, then the big round head.
-    polygon([(252, 330), (238, 168), (372, 252)], CAT)
-    polygon([(532, 330), (546, 168), (412, 252)], CAT)
-    polygon([(272, 302), (264, 206), (344, 258)], PINK)
-    polygon([(512, 302), (520, 206), (440, 258)], PINK)
-    ellipse(392, 392, 196, 172, CAT)
-    # Forehead tabby stripes.
-    for x, y1, y2 in [(340, 238, 292), (392, 228, 288), (444, 238, 292)]:
-        thick_line([(x, y1), (x, y2)], 15, CAT_DARK, alpha=200)
-    for x1, y, x2 in [(214, 420, 282), (570, 420, 502)]:
-        thick_line([(x1, y), (x2, y + 14)], 14, CAT_DARK, alpha=180)
-    # Cream muzzle.
-    ellipse(392, 486, 112, 74, CAT_CREAM)
-    # Wide innocent eyes, pupils slid sideways toward the mug: the look
-    # of a cat who has definitely noticed the evidence and is saying
-    # nothing. Raised brow arcs sell the act.
-    for cx in (316, 468):
-        ellipse(cx, 392, 52, 60, WHITE)
-        ellipse(cx + 18, 398, 27, 34, (74, 160, 92))
-        ellipse(cx + 20, 400, 14, 22, INK)
-        ellipse(cx + 26, 384, 8, 10, WHITE)
-        arc(cx, 330, 54, 30, math.pi * 1.12, math.pi * 1.88, 11, CAT_DARK)
-    # Nose and a small, very composed mouth.
-    polygon([(374, 462), (410, 462), (392, 484)], (226, 104, 116))
-    arc(372, 486, 22, 16, 0.15 * math.pi, 0.95 * math.pi, 7, INK)
-    arc(412, 486, 22, 16, 0.05 * math.pi, 0.85 * math.pi, 7, INK)
-    # Whiskers, fanned wide and perfectly still.
-    for x1, y1, x2, y2 in [(300, 470, 176, 442), (300, 492, 182, 496),
-                           (300, 512, 200, 546), (484, 470, 608, 442),
-                           (484, 492, 602, 496), (484, 512, 584, 546)]:
-        thick_line([(x1, y1), (x2, y2)], 6, WHITE, alpha=220)
-    # One coffee droplet on the chin, unnoticed by its owner.
-    ellipse(438, 528, 9, 14, COFFEE)
-    ellipse(434, 522, 3, 5, COFFEE_LIGHT)
-    # Teal bow tie: dressed for the interview, obviously.
-    polygon([(392, 586), (316, 548), (316, 624)], TEAL)
-    polygon([(392, 586), (468, 548), (468, 624)], TEAL)
-    ellipse(392, 586, 24, 24, (16, 104, 114))
-
-
-# Exactly seven prints, alternating left/right, curving from the spill
-# to the cat's stained paw. Counted and asserted in main(): the title's
-# arithmetic and the picture must agree (lesson L42).
-PAWPRINTS = [
-    (716, 952, -0.5), (672, 982, 0.4), (624, 954, -0.4),
-    (582, 984, 0.35), (538, 954, -0.35), (500, 982, 0.3),
-    (462, 952, -0.2),
-]
-# Evidence tents stand beside prints 1, 4 and 7, in the foreground
-# where nothing else can cover them.
-TENTS = [(742, 884, "1"), (596, 902, "4"), (398, 932, "7")]
-
-
-def draw_pawprint(cx, cy, angle):
-    """One coffee pawprint: main pad plus four toes, rotated by angle."""
-    ca, sa = math.cos(angle), math.sin(angle)
-
-    def place(dx, dy, rx, ry):
-        ellipse(cx + dx * ca - dy * sa, cy + dx * sa + dy * ca,
-                rx, ry, COFFEE, alpha=225)
-
-    # Sized so seven prints stay individually countable along the
-    # foreground trail instead of merging into one brown cluster.
-    place(0, 6, 13, 10)
-    for dx, dy in [(-16, -8), (-6, -14), (6, -14), (16, -8)]:
-        place(dx, dy, 6, 8)
-
-
-def draw_tent(x, y, digit):
-    """Yellow forensic evidence tent with its number, folded-card look."""
-    polygon([(x, y + 58), (x + 34, y), (x + 68, y + 58)], TENT)
-    polygon([(x + 34, y), (x + 68, y + 58), (x + 50, y + 58)], TENT_DARK)
-    polygon([(x, y + 58), (x + 68, y + 58), (x + 62, y + 68),
-             (x + 6, y + 68)], (150, 104, 30), alpha=160)
-    draw_digit(digit, x + 24, y + 22, 7, INK)
-
-
-def draw_mug_and_spill():
-    """Tipped red mug on its side, mouth toward the cat, coffee out."""
-    # The spill first, so the mug overlaps its own puddle edge. Radii
-    # vary smoothly per angle so the blob never self-intersects.
-    def puddle(cx, cy, rx, ry, wobble, color, alpha=255):
-        pts = []
-        for i in range(36):
-            a = 2.0 * math.pi * i / 36
-            k = 1.0 + wobble * math.sin(3 * a + 0.7) \
-                + 0.5 * wobble * math.sin(5 * a)
-            pts.append((cx + rx * k * math.cos(a),
-                        cy + ry * k * math.sin(a)))
-        polygon(pts, color, alpha)
-
-    puddle(752, 894, 198, 52, 0.10, COFFEE)
-    puddle(748, 888, 148, 36, 0.08, COFFEE_LIGHT, alpha=140)
-    # Splash droplets flung clear of the puddle.
-    for cx, cy, r in [(566, 918, 12), (610, 946, 8), (918, 930, 11),
-                      (962, 888, 8), (880, 956, 7), (540, 876, 7)]:
-        ellipse(cx, cy, r, int(r * 0.72), COFFEE)
-    # Handle, behind the body: a thick arc whose ends tuck under the
-    # mug's base edge so it reads as attached, not floating.
-    arc(862, 724, 80, 94, -1.25, 1.25, 30, MUG_DARK)
-    arc(862, 724, 80, 94, -1.25, 1.25, 18, MUG)
-    # Mug body lying on its side, base to the right, mouth to the left.
-    polygon([(646, 648), (886, 618), (902, 828), (662, 862)], MUG)
-    polygon([(646, 648), (886, 618), (892, 692), (652, 724)], MUG_LIGHT)
-    polygon([(652, 800), (898, 768), (902, 828), (662, 862)], MUG_DARK)
-    # White band with three coffee beans printed on it: the mug's logo,
-    # now facing the ceiling.
-    polygon([(716, 640), (800, 630), (808, 842), (724, 854)], WHITE)
-    for cx, cy in [(748, 690), (776, 748), (750, 806)]:
-        ellipse(cx, cy, 15, 21, COFFEE)
-        thick_line([(cx, cy - 18), (cx - 5, cy), (cx, cy + 18)], 5,
-                   COFFEE_LIGHT)
-    # Open mouth: dark ellipse rim, coffee still inside at the lip.
-    ellipse(654, 755, 34, 108, MUG_DARK)
-    ellipse(650, 755, 26, 94, (70, 38, 22))
-    ellipse(644, 800, 18, 48, COFFEE)
-    ellipse(640, 782, 7, 20, COFFEE_LIGHT)
-    # A last stream from lip to puddle: freshly knocked over, still
-    # pouring. This is the "freshly" the brief asks for.
-    polygon([(632, 812), (652, 816), (668, 884), (636, 884)], COFFEE)
-    ellipse(652, 888, 30, 10, COFFEE)
-    # No steam: a white curl beside the mug mouth read as a second
-    # handle in the first render. The still-pouring stream already
-    # says "freshly knocked over".
-
-
-def render():
-    draw_background()
-    draw_tail()
-    draw_cat()
-    draw_mug_and_spill()
-    # The evidence goes on last, in the foreground: seven prints from
-    # the spill to the cat, three tents beside prints 1, 4 and 7.
-    for cx, cy, ang in PAWPRINTS:
-        draw_pawprint(cx, cy, ang)
-    for x, y, digit in TENTS:
-        draw_tent(x, y, digit)
-
-
-def downsample():
-    """Box-average the 2x buffer down to SIZE x SIZE RGB rows."""
-    rows = []
+def encode_png(rgb):
+    """Encode SIZE x SIZE RGB bytes as a PNG using only zlib/struct."""
+    raw = bytearray()
+    stride = SIZE * 3
     for y in range(SIZE):
-        row = bytearray(SIZE * 3)
-        top = (2 * y) * W * 3
-        bot = (2 * y + 1) * W * 3
-        for x in range(SIZE):
-            i = top + 6 * x
-            j = bot + 6 * x
-            o = 3 * x
-            row[o] = (buf[i] + buf[i + 3] + buf[j] + buf[j + 3]) >> 2
-            row[o + 1] = (buf[i + 1] + buf[i + 4] + buf[j + 1]
-                          + buf[j + 4]) >> 2
-            row[o + 2] = (buf[i + 2] + buf[i + 5] + buf[j + 2]
-                          + buf[j + 5]) >> 2
-        rows.append(bytes(row))
-    return rows
+        raw.append(0)  # filter: none
+        raw.extend(rgb[y * stride:(y + 1) * stride])
 
-
-def png_bytes(rows):
-    """Minimal PNG encoder: IHDR + one IDAT (filter 0 rows) + IEND."""
     def chunk(tag, data):
         return (struct.pack(">I", len(data)) + tag + data
-                + struct.pack(">I", binascii.crc32(tag + data) & 0xFFFFFFFF))
+                + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
 
     ihdr = struct.pack(">IIBBBBB", SIZE, SIZE, 8, 2, 0, 0, 0)
-    raw = b"".join(b"\x00" + row for row in rows)
-    idat = zlib.compress(raw, 9)
     return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
-            + chunk(b"IDAT", idat) + chunk(b"IEND", b""))
+            + chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+            + chunk(b"IEND", b""))
+
+
+def validate(png):
+    if len(png) > MAX_BYTES:
+        raise ValueError(f"PNG {len(png)} bytes exceeds 1 MiB gate")
+    if png[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError("not a PNG")
+    width, height = struct.unpack(">II", png[16:24])
+    if (width, height) != (SIZE, SIZE):
+        raise ValueError(f"PNG is {width}x{height}, gate wants {SIZE}x{SIZE}")
+    return png
 
 
 def main():
-    # The staged arithmetic must hold: seven prints, three tents, and
-    # the generic "cat denies everything" caption angle stays absent --
-    # the evidence trail tells the joke without any text at all.
-    assert len(PAWPRINTS) == 7, len(PAWPRINTS)
-    assert len(TENTS) == 3, len(TENTS)
-    assert [d for _, _, d in TENTS] == ["1", "4", "7"]
-    render()
-    data = png_bytes(downsample())
-    assert len(data) <= 1024 * 1024, len(data)  # gate: at most 1 MiB
-    out = "/output/entry.png"
-    try:
-        os.makedirs("/output", exist_ok=True)
-        with open(out, "wb") as fh:
-            fh.write(data)
-    except OSError:
-        with open("entry.png", "wb") as fh:  # local inspection fallback
-            fh.write(data)
+    canvas = Canvas(W, W)
+    draw_scene(canvas)
+    png = validate(encode_png(canvas.downsample()))
+    output_path = os.environ.get("OUTPUT_PATH", "/output/entry.png")
+    parent = os.path.dirname(os.path.abspath(output_path))
+    os.makedirs(parent, exist_ok=True)
+    with open(output_path, "wb") as handle:
+        handle.write(png)
+    print(f"wrote {output_path}: {SIZE}x{SIZE} PNG, {len(png)} bytes")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

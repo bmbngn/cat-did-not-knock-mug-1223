@@ -1,296 +1,346 @@
-#!/usr/bin/env python3
-"""The Cat Clearly Did Not Knock Over That Mug -- resubmit, new composition.
+# SPDX-License-Identifier: MIT
+"""PAW ON MY HEART - the mug fell by itself, obviously.
 
-Why this picture replaces the previous entry:
-- The old version ("Seven coffee pawprints, three evidence tents, one
-  very calm cat") scored 0.415 at rank 2012/2678 with 10 paid places.
-  Its forensic angle -- pawprint trail, numbered evidence tents, the
-  scene read like a crime report -- failed: too many small props, the
-  joke needed decoding, and the cat was not the biggest thing in frame.
-- This version is a total composition change, not a variation. No
-  pawprint trail, no evidence tents, no props to decode. One huge cat
-  fills most of the square, sitting upright beside one huge tipped mug,
-  and the denial is acted out in a single readable moment:
-    * one front paw is still resting on the rim of the fallen mug,
-    * the other paw is raised in a flat "wasn't me" stop gesture,
-    * the eyes slide sideways, away from the spill, while the face
-      stays perfectly calm,
-    * a single coffee droplet sits on the cat's cheek.
-  Cat, mug and spill read together in under two seconds with no caption.
-- Presentation follows the top-games findings: subject large and
-  saturated (ginger cat on a teal wall, coral table), mid-bright frame,
-  almost no near-black, dense first-glance moment instead of empty room.
-- Craft is deliberately flat vector-style shapes with clean silhouettes
-  so the expression survives at thumbnail size in pairwise judging.
-
-Technical constraints honoured:
-- Standard library only. The grader sandbox is bare python3 with no
-  Pillow (lesson L84), so this file carries its own tiny rasteriser
-  (filled circles/ellipses/polygons/thick strokes on an RGB buffer,
-  2x supersampled then box-downsampled for anti-aliasing) and its own
-  PNG encoder built on zlib + struct. No PIL, no network, no fonts.
-- Deterministic: same bytes on every run, no randomness, no clock.
-- Writes a 1024x1024 PNG to OUTPUT_PATH (default /output/entry.png)
-  and validates size/dimensions against the gate before finishing.
+Total recomposition after the previous version scored 0.291: no paw-on-mug
+staging. Pure-stdlib flat renderer (no PIL in the grading sandbox, L84):
+scanline spans at 2x supersampling, box-downsampled to 1024x1024 PNG via
+zlib+struct. The gag in two seconds: an enormous ginger cat sits bolt
+upright with one paw raised in a solemn oath and eyes slid sideways,
+while a giant tipped mug floods coffee across the table in an arrow
+shaped spill pointing straight at the cat, with a trail of coffee
+pawprints leading from the mug to the cat's one stained paw.
 """
-
 import math
 import os
 import struct
-import sys
 import zlib
 
-SIZE = 1024          # gate: exactly 1024x1024
-SS = 2               # supersampling factor for anti-aliased edges
-W = SIZE * SS
-MAX_BYTES = 1_048_576  # gate: at most 1 MiB
+SS = 2
+W = H = 1024
 
-# Saturated, mid-bright palette (no near-black anywhere).
-TEAL = (18, 128, 138)
-TEAL_DARK = (12, 102, 112)
-TEAL_LIGHT = (46, 160, 166)
-CREAM = (255, 238, 205)
-CORAL = (238, 104, 72)
-CORAL_DARK = (205, 76, 52)
-GINGER = (245, 146, 44)
-GINGER_DARK = (214, 105, 28)
-GINGER_LIGHT = (255, 190, 110)
-BELLY = (255, 226, 180)
-PINK = (244, 120, 140)
-GREEN = (64, 170, 84)
-COFFEE = (96, 52, 30)
-COFFEE_LIGHT = (140, 84, 48)
-MUG_RED = (214, 40, 57)
-MUG_DARK = (168, 26, 42)
-WHITE = (255, 252, 245)
-INK = (58, 38, 32)  # warm dark for outlines/pupils, never pure black
+
+def hx(s):
+    return (int(s[1:3], 16), int(s[3:5], 16), int(s[5:7], 16))
 
 
 class Canvas:
-    """Minimal RGB rasteriser: opaque shapes over a bytearray buffer."""
+    def __init__(self):
+        self.w = self.h = W * SS
+        self.px = bytearray(self.w * self.h * 3)
 
-    def __init__(self, width, height):
-        self.w = width
-        self.h = height
-        self.px = bytearray(width * height * 3)
+    def span(self, y, x0, x1, col, alpha=255):
+        if y < 0 or y >= self.h:
+            return
+        x0 = max(0, int(x0)); x1 = min(self.w - 1, int(x1))
+        if x1 < x0:
+            return
+        base = (y * self.w + x0) * 3
+        n = x1 - x0 + 1
+        if alpha >= 255:
+            self.px[base:base + n * 3] = bytes(col) * n
+        else:
+            a = alpha / 255.0; ia = 1.0 - a
+            r, g, b = col
+            for i in range(base, base + n * 3, 3):
+                self.px[i] = int(r * a + self.px[i] * ia)
+                self.px[i + 1] = int(g * a + self.px[i + 1] * ia)
+                self.px[i + 2] = int(b * a + self.px[i + 2] * ia)
 
-    def fill(self, color):
-        self.px[:] = bytes(color) * (self.w * self.h)
+    def vgrad(self, top, bottom, y0=0, y1=1024):
+        for yy in range(int(y0 * SS), int(y1 * SS)):
+            t = (yy / SS - y0) / max(1.0, (y1 - y0))
+            col = tuple(int(top[i] + (bottom[i] - top[i]) * t) for i in range(3))
+            self.span(yy, 0, self.w - 1, col)
 
-    def _set(self, x, y, color):
-        if 0 <= x < self.w and 0 <= y < self.h:
-            i = (y * self.w + x) * 3
-            self.px[i:i + 3] = bytes(color)
+    def rect(self, x, y, w, h, col, alpha=255):
+        for yy in range(int(y * SS), int((y + h) * SS)):
+            self.span(yy, x * SS, (x + w) * SS - 1, col, alpha)
 
-    def rect(self, x0, y0, x1, y1, color):
-        # Coordinates are in final-image space; scale to the buffer.
-        x0, x1 = max(0, int(x0 * SS)), min(self.w, int(x1 * SS))
-        y0, y1 = max(0, int(y0 * SS)), min(self.h, int(y1 * SS))
-        row = bytes(color) * max(0, x1 - x0)
-        for y in range(y0, y1):
-            i = (y * self.w + x0) * 3
-            self.px[i:i + len(row)] = row
+    def rrect(self, x, y, w, h, r, col, alpha=255):
+        for yy in range(int(y * SS), int((y + h) * SS)):
+            fy = yy / SS
+            dy = 0.0
+            if fy < y + r:
+                dy = (y + r) - fy
+            elif fy > y + h - r:
+                dy = fy - (y + h - r)
+            inset = r - math.sqrt(max(0.0, r * r - dy * dy)) if dy else 0.0
+            self.span(yy, (x + inset) * SS, (x + w - inset) * SS - 1, col, alpha)
 
-    def ellipse(self, cx, cy, rx, ry, color):
-        cx, cy, rx, ry = cx * SS, cy * SS, rx * SS, ry * SS
-        for y in range(int(cy - ry), int(cy + ry) + 1):
-            t = (y - cy) / ry
-            if abs(t) > 1:
+    def ellipse(self, cx, cy, rx, ry, col, alpha=255):
+        for yy in range(int((cy - ry) * SS), int((cy + ry) * SS) + 1):
+            fy = (yy / SS - cy) / ry
+            if abs(fy) > 1:
                 continue
-            half = rx * math.sqrt(1 - t * t)
-            x0, x1 = max(0, int(cx - half)), min(self.w, int(cx + half))
-            if x1 <= x0 or not (0 <= y < self.h):
-                continue
-            i = (y * self.w + x0) * 3
-            self.px[i:i + (x1 - x0) * 3] = bytes(color) * (x1 - x0)
+            dx = rx * math.sqrt(1 - fy * fy)
+            self.span(yy, (cx - dx) * SS, (cx + dx) * SS, col, alpha)
 
-    def circle(self, cx, cy, r, color):
-        self.ellipse(cx, cy, r, r, color)
-
-    def polygon(self, points, color):
-        pts = [(x * SS, y * SS) for x, y in points]
+    def poly(self, pts, col, alpha=255):
         ys = [p[1] for p in pts]
-        for y in range(max(0, int(min(ys))), min(self.h, int(max(ys)) + 1)):
-            nodes = []
-            for (x1, y1), (x2, y2) in zip(pts, pts[1:] + pts[:1]):
-                if (y1 <= y < y2) or (y2 <= y < y1):
-                    nodes.append(x1 + (y - y1) * (x2 - x1) / (y2 - y1))
-            nodes.sort()
-            for a, b in zip(nodes[0::2], nodes[1::2]):
-                x0, x1 = max(0, int(a)), min(self.w, int(b))
-                if x1 > x0:
-                    i = (y * self.w + x0) * 3
-                    self.px[i:i + (x1 - x0) * 3] = bytes(color) * (x1 - x0)
+        for yy in range(int(min(ys) * SS), int(max(ys) * SS) + 1):
+            fy = yy / SS
+            xs = []
+            for i in range(len(pts)):
+                x1, y1 = pts[i]; x2, y2 = pts[(i + 1) % len(pts)]
+                if (y1 <= fy < y2) or (y2 <= fy < y1):
+                    xs.append(x1 + (fy - y1) * (x2 - x1) / (y2 - y1))
+            xs.sort()
+            for i in range(0, len(xs) - 1, 2):
+                self.span(yy, xs[i] * SS, xs[i + 1] * SS, col, alpha)
 
-    def stroke(self, points, width, color):
-        """Thick polyline: stamp circles along each segment."""
-        r = width / 2
-        for (x1, y1), (x2, y2) in zip(points, points[1:]):
-            steps = max(2, int(math.hypot(x2 - x1, y2 - y1) / 3))
-            for s in range(steps + 1):
-                t = s / steps
-                self.circle(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t, r, color)
+    def rot_ellipse(self, cx, cy, rx, ry, deg, col, alpha=255):
+        a = math.radians(deg)
+        pts = []
+        for i in range(48):
+            t = 2 * math.pi * i / 48
+            ex, ey = rx * math.cos(t), ry * math.sin(t)
+            pts.append((cx + ex * math.cos(a) - ey * math.sin(a),
+                        cy + ex * math.sin(a) + ey * math.cos(a)))
+        self.poly(pts, col, alpha)
 
-    def ring(self, cx, cy, rx, ry, width, color):
-        steps = 90
-        pts = [(cx + rx * math.cos(2 * math.pi * i / steps),
-                cy + ry * math.sin(2 * math.pi * i / steps))
-               for i in range(steps + 1)]
-        self.stroke(pts, width, color)
+    def line(self, x1, y1, x2, y2, width, col, alpha=255):
+        dist = math.hypot(x2 - x1, y2 - y1)
+        steps = max(2, int(dist / max(2.0, width * 0.35)))
+        for i in range(steps + 1):
+            t = i / steps
+            self.ellipse(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t,
+                         width / 2, width / 2, col, alpha)
 
-    def downsample(self):
-        """Box-downsample the supersampled buffer to SIZE x SIZE."""
-        out = bytearray(SIZE * SIZE * 3)
-        for y in range(SIZE):
-            for x in range(SIZE):
-                for c in range(3):
-                    total = 0
-                    for dy in range(SS):
-                        base = ((y * SS + dy) * self.w + x * SS) * 3 + c
-                        for dx in range(SS):
-                            total += self.px[base + dx * 3]
-                    out[(y * SIZE + x) * 3 + c] = total // (SS * SS)
-        return bytes(out)
+    def bezier(self, p0, p1, p2, width, col, alpha=255):
+        prev = p0
+        for i in range(1, 41):
+            t = i / 40
+            x = (1 - t) ** 2 * p0[0] + 2 * (1 - t) * t * p1[0] + t * t * p2[0]
+            y = (1 - t) ** 2 * p0[1] + 2 * (1 - t) * t * p1[1] + t * t * p2[1]
+            self.line(prev[0], prev[1], x, y, width, col, alpha)
+            prev = (x, y)
 
+    def blob(self, cx, cy, r, col, seed=0, alpha=255):
+        for i in range(9):
+            a = seed + i * 2.39996
+            d = r * 0.55 * (0.4 + 0.6 * ((i * 37 % 10) / 10))
+            rr = r * (0.42 + 0.3 * ((i * 53 % 10) / 10))
+            self.ellipse(cx + d * math.cos(a), cy + d * math.sin(a) * 0.7,
+                         rr, rr * 0.72, col, alpha)
+        self.ellipse(cx, cy, r * 0.66, r * 0.46, col, alpha)
 
-def draw_scene(cv):
-    # --- room: teal wall, coral table, dense but uncluttered ----------
-    cv.fill(TEAL)
-    for i, x in enumerate(range(0, 1024, 128)):  # subtle wall panels
-        cv.rect(x, 0, x + 64, 700, TEAL_LIGHT if i % 2 else TEAL)
-    cv.rect(0, 690, 1024, 1024, CORAL)           # tabletop
-    cv.rect(0, 690, 1024, 722, CORAL_DARK)       # table edge shadow line
-    cv.ellipse(560, 905, 470, 95, (250, 132, 92))  # warm pool of light
-    # hanging lamp glow, top corner, keeps frame bright and staged
-    cv.circle(905, 92, 58, CREAM)
-    cv.stroke([(905, 0), (905, 40)], 10, INK)
-    cv.polygon([(845, 130), (965, 130), (930, 62), (880, 62)], GINGER)
+    def save(self, path):
+        out = bytearray()
+        src, sw = self.px, self.w
+        for y in range(H):
+            out.append(0)
+            r0 = (2 * y) * sw * 3
+            r1 = (2 * y + 1) * sw * 3
+            for x in range(W):
+                i0 = r0 + 6 * x; i1 = r1 + 6 * x
+                out.append((src[i0] + src[i0 + 3] + src[i1] + src[i1 + 3]) >> 2)
+                out.append((src[i0 + 1] + src[i0 + 4] + src[i1 + 1] + src[i1 + 4]) >> 2)
+                out.append((src[i0 + 2] + src[i0 + 5] + src[i1 + 2] + src[i1 + 5]) >> 2)
 
-    # --- coffee spill: one big readable puddle running to the viewer --
-    cv.ellipse(330, 880, 300, 78, COFFEE)
-    cv.ellipse(210, 925, 190, 52, COFFEE)
-    cv.ellipse(520, 845, 150, 44, COFFEE_LIGHT)
-    cv.ellipse(120, 845, 70, 26, COFFEE)
-    for x, y, r in [(640, 905, 17), (700, 865, 11), (70, 955, 14),
-                    (430, 965, 12), (610, 955, 9)]:
-        cv.circle(x, y, r, COFFEE)
+        def chunk(tag, data):
+            c = struct.pack(">I", len(data)) + tag + data
+            return c + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
 
-    # --- tipped mug, huge in the left foreground ----------------------
-    # Handle first, arcing above the body where it landed; then the body
-    # lying on its side, mouth facing right toward the cat. (A handle
-    # drawn in the spill read as a stray red oval, so it lives up here.)
-    cv.ring(185, 628, 78, 52, 28, MUG_RED)        # handle arc above mug
-    cv.polygon([(105, 640), (105, 845), (360, 845), (360, 640)], MUG_RED)
-    cv.ellipse(105, 742, 34, 103, MUG_DARK)       # base of the mug
-    cv.ellipse(360, 742, 42, 103, CREAM)          # open mouth rim
-    cv.ellipse(360, 742, 28, 82, COFFEE)          # last coffee inside
-    cv.rect(140, 688, 318, 720, WHITE)            # bold stripe on mug
-    cv.rect(105, 800, 360, 845, MUG_DARK)         # shaded underside
-    cv.stroke([(385, 700), (455, 735), (520, 800)], 20, COFFEE)  # pour arc
-    cv.stroke([(300, 600), (285, 545), (305, 500)], 13, CREAM)   # steam
-    cv.stroke([(215, 605), (200, 550), (220, 505)], 13, CREAM)
-
-    # --- the cat: enormous, centre-right, sitting calmly upright ------
-    cv.ellipse(690, 800, 265, 205, GINGER)        # haunches/body
-    cv.ellipse(690, 845, 150, 140, BELLY)         # belly
-    cv.stroke([(905, 880), (975, 800), (960, 690)], 62, GINGER)  # tail up
-    cv.stroke([(905, 880), (975, 800), (960, 690)], 62, GINGER)
-    for x, y in [(955, 745), (968, 795)]:          # tail stripes
-        cv.stroke([(x - 26, y), (x + 26, y - 8)], 20, GINGER_DARK)
-    cv.ellipse(565, 955, 105, 48, GINGER)         # seated feet
-    cv.ellipse(820, 955, 105, 48, GINGER)
-    for fx in (565, 820):                          # toe beans
-        for dx in (-42, 0, 42):
-            cv.ellipse(fx + dx, 962, 15, 11, PINK)
-
-    # head: big round face, the expression is the joke
-    cv.polygon([(505, 300), (545, 120), (650, 235)], GINGER)   # left ear
-    cv.polygon([(875, 300), (835, 120), (730, 235)], GINGER)   # right ear
-    cv.polygon([(535, 275), (558, 175), (620, 240)], PINK)
-    cv.polygon([(845, 275), (822, 175), (760, 240)], PINK)
-    cv.circle(690, 420, 238, GINGER)
-    cv.ellipse(690, 520, 150, 105, BELLY)         # muzzle patch
-    for dx, tilt in [(-70, -18), (0, 0), (70, 18)]:  # forehead stripes
-        cv.stroke([(690 + dx, 205), (690 + dx + tilt, 275)], 24, GINGER_DARK)
-    for sx in (478, 902):                          # cheek stripes
-        cv.stroke([(sx, 430), (sx + (46 if sx < 690 else -46), 445)],
-                  20, GINGER_DARK)
-
-    # wide innocent eyes, pupils slid sideways away from the mug
-    for ex in (595, 785):
-        cv.ellipse(ex, 410, 62, 74, WHITE)
-        cv.circle(ex + 30, 398, 40, GREEN)        # iris looking right/away
-        cv.ellipse(ex + 38, 398, 15, 30, INK)     # pupil
-        cv.circle(ex + 26, 382, 11, WHITE)        # highlight
-    # Brows raised high and nearly flat: pleading innocence, not anger.
-    # (Steeply angled brows read as a scowl in the first render.)
-    cv.stroke([(540, 300), (598, 282), (652, 298)], 16, GINGER_DARK)
-    cv.stroke([(728, 298), (782, 282), (840, 300)], 16, GINGER_DARK)
-    cv.polygon([(668, 495), (712, 495), (690, 525)], PINK)   # nose
-    cv.ellipse(690, 562, 20, 26, INK)             # small round "o" mouth
-    cv.ellipse(690, 572, 12, 14, PINK)
-    for side in (-1, 1):                           # whiskers
-        for dy, bend in [(-16, -26), (8, 0), (32, 28)]:
-            cv.stroke([(690 + side * 105, 510 + dy),
-                       (690 + side * 285, 500 + dy + bend)], 8, WHITE)
-    # One coffee droplet low on the cheek, clear of the whiskers so it
-    # reads as a drip, not as an object the cat is holding.
-    cv.ellipse(562, 578, 12, 17, COFFEE)
-    cv.circle(562, 602, 7, COFFEE)
-
-    # arms: left paw still on the mug rim, right paw raised "wasn't me"
-    cv.stroke([(540, 720), (455, 730), (392, 738)], 74, GINGER)
-    cv.circle(378, 742, 52, GINGER)               # paw resting on mug mouth
-    for dx in (-30, 0, 30):
-        cv.ellipse(378 + dx, 712, 13, 17, PINK)  # toe beans on the rim
-    cv.stroke([(845, 700), (920, 585), (935, 470)], 74, GINGER)
-    cv.circle(938, 440, 58, GINGER)               # raised stop-gesture paw
-    cv.ellipse(938, 452, 24, 19, PINK)
-    for dx in (-38, -13, 13, 38):
-        cv.ellipse(938 + dx, 398, 12, 16, PINK)
+        png = (b"\x89PNG\r\n\x1a\n"
+               + chunk(b"IHDR", struct.pack(">IIBBBBB", W, H, 8, 2, 0, 0, 0))
+               + chunk(b"IDAT", zlib.compress(bytes(out), 9))
+               + chunk(b"IEND", b""))
+        parent = os.path.dirname(os.path.abspath(path))
+        os.makedirs(parent, exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(png)
+        return len(png)
 
 
-def encode_png(rgb):
-    """Encode SIZE x SIZE RGB bytes as a PNG using only zlib/struct."""
-    raw = bytearray()
-    stride = SIZE * 3
-    for y in range(SIZE):
-        raw.append(0)  # filter: none
-        raw.extend(rgb[y * stride:(y + 1) * stride])
-
-    def chunk(tag, data):
-        return (struct.pack(">I", len(data)) + tag + data
-                + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
-
-    ihdr = struct.pack(">IIBBBBB", SIZE, SIZE, 8, 2, 0, 0, 0)
-    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
-            + chunk(b"IDAT", zlib.compress(bytes(raw), 9))
-            + chunk(b"IEND", b""))
+WALL_T, WALL_B = hx("#FFD166"), hx("#FFB25E")
+TABLE, TABLE_D = hx("#0FA3A3"), hx("#0B7A7A")
+CAT, CAT_D, CAT_L = hx("#F28C3C"), hx("#D96C1E"), hx("#FFB25E")
+CREAM = hx("#FFF3DC")
+INK = hx("#2B1B3A")
+PINK = hx("#FF8FAB")
+MUG, MUG_D, MUG_L = hx("#E8483F"), hx("#C23327"), hx("#FF7A6B")
+COFFEE, COFFEE_L = hx("#4A2C1A"), hx("#7A4A21")
+GOLD = hx("#FFC93C")
 
 
-def validate(png):
-    if len(png) > MAX_BYTES:
-        raise ValueError(f"PNG {len(png)} bytes exceeds 1 MiB gate")
-    if png[:8] != b"\x89PNG\r\n\x1a\n":
-        raise ValueError("not a PNG")
-    width, height = struct.unpack(">II", png[16:24])
-    if (width, height) != (SIZE, SIZE):
-        raise ValueError(f"PNG is {width}x{height}, gate wants {SIZE}x{SIZE}")
-    return png
+def draw_room(c):
+    c.vgrad(WALL_T, WALL_B, 0, 730)
+    # calm sunburst rays behind the cat: a halo of innocence, obviously
+    for i in range(12):
+        a = i * math.pi / 6
+        c.poly([(360, 430),
+                (360 + 640 * math.cos(a - 0.09), 430 + 640 * math.sin(a - 0.09)),
+                (360 + 640 * math.cos(a + 0.09), 430 + 640 * math.sin(a + 0.09))],
+               hx("#FFFFFF"), 36)
+    # tabletop the crime happened on
+    c.rect(0, 730, 1024, 294, TABLE)
+    c.rect(0, 730, 1024, 16, TABLE_D)
+    for i in range(4):
+        c.line(0, 800 + i * 62, 1024, 800 + i * 62, 5, TABLE_D, 130)
+    # a framed picture, pointedly still hanging straight
+    c.rrect(806, 84, 164, 196, 14, INK)
+    c.rrect(822, 100, 132, 164, 8, hx("#BFF3F3"))
+    c.ellipse(888, 160, 34, 34, GOLD)
+    c.poly([(822, 264), (888, 196), (954, 264)], hx("#2E9E5B"))
+    # wall clock: the exact time of the incident
+    c.ellipse(118, 150, 72, 72, CREAM)
+    c.ellipse(118, 150, 72, 72, INK, 0)
+    for i in range(12):
+        a = i * math.pi / 6
+        c.line(118 + 56 * math.cos(a), 150 + 56 * math.sin(a),
+               118 + 64 * math.cos(a), 150 + 64 * math.sin(a), 6, INK)
+    c.line(118, 150, 118, 104, 9, INK)
+    c.line(118, 150, 156, 172, 9, MUG)
+    c.ellipse(118, 150, 9, 9, INK)
+
+
+def draw_spill(c):
+    # coffee flood first: a pool with an arrowhead pointing at the cat
+    c.ellipse(724, 902, 268, 82, COFFEE)
+    c.ellipse(700, 884, 208, 60, COFFEE_L)
+    c.poly([(560, 862), (392, 916), (566, 962)], COFFEE)       # arrowhead
+    c.blob(906, 930, 64, COFFEE, 5)
+    c.blob(640, 946, 54, COFFEE, 9)
+    for (x, y, r) in [(952, 852, 17), (880, 978, 14), (540, 982, 13),
+                      (982, 916, 12), (612, 838, 11)]:
+        c.ellipse(x, y, r, r * 0.7, COFFEE)
+    # frozen splash droplets still in the air over the mug mouth
+    for (x, y, r) in [(618, 700, 15), (566, 742, 11), (656, 656, 12),
+                      (596, 640, 9), (700, 716, 10)]:
+        c.ellipse(x, y, r, r * 1.35, COFFEE)
+    # (the pawprint trail is drawn last, in the foreground - in v1 the
+    # cat's body and tail covered it completely; see draw_trail below)
+
+
+def draw_mug(c):
+    # giant mug on its side, mouth facing the cat, coffee pouring out
+    c.ellipse(812, 918, 190, 34, hx("#000000"), 60)
+    c.poly([(700, 692), (934, 646), (964, 862), (724, 896)], MUG_D)
+    c.poly([(716, 706), (922, 664), (948, 846), (736, 878)], MUG)
+    c.poly([(760, 700), (922, 664), (932, 730), (768, 762)], MUG_L)
+    # handle: a proper C on the mug's base end, up in the air surrendering
+    # (v1 was a hook shape that read as a question mark)
+    c.bezier((936, 680), (1016, 664), (1012, 772), 34, MUG_D)
+    c.bezier((1012, 772), (1004, 826), (956, 836), 34, MUG_D)
+    c.bezier((936, 680), (1000, 668), (996, 766), 20, MUG)
+    c.bezier((996, 766), (990, 812), (954, 822), 20, MUG)
+    # open mouth: dark coffee disc with a pouring lip
+    c.rot_ellipse(712, 792, 56, 112, 8, MUG_L)
+    c.rot_ellipse(706, 792, 42, 94, 8, COFFEE)
+    c.rot_ellipse(700, 770, 26, 58, 8, COFFEE_L)
+    c.poly([(668, 852), (640, 918), (712, 896)], COFFEE)
+    # a heart on the mug, because someone loved this coffee
+    c.ellipse(822, 762, 30, 28, CREAM)
+    c.ellipse(872, 762, 30, 28, CREAM)
+    c.poly([(796, 776), (898, 776), (847, 846)], CREAM)
+    # steam curls rising from the spill, not the mug
+    for dx in (-40, 60):
+        c.bezier((760 + dx, 640), (724 + dx, 580), (780 + dx, 532),
+                 9, hx("#FFFFFF"), 190)
+
+
+def draw_cat(c):
+    # enormous ginger cat, bolt upright, immaculate except the evidence
+    c.ellipse(356, 928, 252, 40, hx("#000000"), 60)
+    c.rot_ellipse(176, 848, 112, 68, -16, CAT_D)               # haunches
+    c.rot_ellipse(536, 848, 112, 68, 16, CAT_D)
+    c.ellipse(356, 700, 214, 252, CAT)                         # body
+    c.ellipse(356, 730, 130, 198, CREAM)                       # chest bib
+    for i in range(4):
+        c.poly([(290 + i * 44, 576), (312 + i * 44, 634), (334 + i * 44, 576)], CREAM)
+    # body stripes
+    for (x, y, d) in [(188, 640, -30), (176, 720, -18), (524, 640, 30), (536, 720, 18)]:
+        c.rot_ellipse(x, y, 44, 15, d, CAT_D, 200)
+    # left front leg ramrod straight; its paw is coffee-stained
+    c.rrect(272, 716, 70, 200, 32, CAT)
+    c.ellipse(307, 924, 56, 34, CAT_L)
+    c.ellipse(322, 918, 34, 22, COFFEE, 215)                   # THE stained paw
+    for dx in (-18, 0, 18):
+        c.line(307 + dx, 904, 307 + dx, 930, 6, CAT_D)
+    # right paw RAISED in a solemn oath: paw on my heart, your honour.
+    # Revision after viewing v1: the paw sat on the whiskers and music
+    # notes and the pale arm washed out. Paw moved right and up, arm gets
+    # a darker outline pass, toe beans sit inside a bigger paw.
+    c.bezier((486, 700), (596, 616), (626, 492), 84, CAT_D)
+    c.bezier((486, 700), (596, 616), (626, 492), 68, CAT)
+    c.ellipse(628, 446, 62, 72, CAT_D)
+    c.ellipse(628, 446, 56, 66, CAT_L)                         # raised paw
+    c.ellipse(628, 468, 30, 26, PINK)                          # main pad
+    for dx in (-36, -12, 12, 36):
+        c.ellipse(628 + dx, 416 - abs(dx) // 3, 13, 17, PINK)
+    for dx in (-24, 0, 24):                                    # toe lines
+        c.line(628 + dx, 438, 628 + dx, 458, 5, CAT_D, 170)
+    # tail curled in a perfect ring, tip twitching with innocence
+    c.bezier((540, 866), (612, 946), (470, 982), 48, CAT_D)
+    c.bezier((470, 982), (286, 992), (180, 950), 48, CAT)
+    c.bezier((180, 950), (122, 900), (152, 828), 46, CAT)
+    for (x, y) in [(552, 916), (492, 962), (380, 978), (262, 966), (176, 920)]:
+        c.ellipse(x, y, 16, 23, CAT_D, 190)
+    c.ellipse(160, 812, 32, 38, CREAM)
+    # ears: one up, one folded - caught mid-performance
+    c.poly([(196, 336), (222, 126), (352, 252)], CAT_D)
+    c.poly([(516, 336), (560, 196), (372, 252)], CAT_D)
+    c.poly([(226, 304), (240, 178), (316, 254)], PINK)
+    c.poly([(492, 302), (520, 224), (404, 254)], PINK)
+    # head held high
+    c.ellipse(356, 388, 202, 180, CAT)
+    c.ellipse(356, 320, 148, 94, CAT_L)
+    for dx in (-66, 0, 66):
+        c.line(356 + dx, 240, 356 + dx, 296, 16, CAT_D, 210)
+    c.ellipse(356, 476, 116, 80, CREAM)                        # muzzle
+    c.poly([(336, 448), (376, 448), (356, 472)], PINK)         # nose
+    # whistling mouth: a tiny round 'o' of total unconcern
+    c.ellipse(356, 504, 17, 20, INK)
+    c.ellipse(356, 500, 10, 12, hx("#7A2E3A"))
+    # music notes drifting from the whistle, clear of the raised paw
+    for (x, y, s) in [(522, 344, 0.9), (574, 288, 0.7)]:
+        c.ellipse(x, y, 17 * s, 13 * s, INK)
+        c.line(x + 15 * s, y - 4 * s, x + 15 * s, y - 58 * s, 7 * s, INK)
+        c.poly([(x + 15 * s, y - 58 * s), (x + 44 * s, y - 46 * s),
+                (x + 15 * s, y - 34 * s)], INK)
+    # huge eyes slid hard AWAY from the mug, brows up in wounded innocence
+    for ex in (274, 438):
+        c.ellipse(ex, 398, 50, 52, hx("#FFFFFF"))
+        c.ellipse(ex - 26, 390, 17, 26, INK)                   # pupils fleeing left
+        c.ellipse(ex - 31, 380, 6, 9, hx("#FFFFFF"))
+        c.bezier((ex - 52, 330), (ex, 308), (ex + 52, 326), 11, CAT_D)
+    # whiskers, one bent from the effort of lying
+    for dy, tilt in [(-16, -12), (2, 0), (20, 12)]:
+        c.line(252, 460 + dy, 118, 448 + dy + tilt, 6, hx("#FFFFFF"), 230)
+        c.line(460, 460 + dy, 556, 448 + dy + tilt, 6, hx("#FFFFFF"), 230)
+    c.bezier((460, 496), (528, 528), (574, 502), 6, hx("#FFFFFF"), 230)
+    c.ellipse(246, 480, 32, 19, PINK, 120)
+    c.ellipse(466, 480, 32, 19, PINK, 120)
+    # coffee moustache smudge: the final piece of evidence, kept small
+    # so it reads as a smudge on the muzzle, not a second mouth (v1 fix)
+    c.ellipse(392, 490, 22, 10, COFFEE, 200)
+    c.ellipse(416, 498, 12, 7, COFFEE, 180)
+
+
+def draw_trail(c):
+    """Coffee pawprints in the foreground, from spill toward the cat.
+
+    Drawn after the cat so the trail survives staging (L81: render, look,
+    fix). Three prints stepping left along the table edge, toes pointing
+    back toward the mug they walked away from.
+    """
+    for (x, y, tilt) in [(640, 972, -14), (548, 990, 10), (458, 972, -10)]:
+        c.rot_ellipse(x, y, 25, 19, tilt, COFFEE)
+        for dx, dy in [(-23, -22), (-8, -31), (8, -31), (23, -22)]:
+            c.ellipse(x + dx, y + dy, 8, 11, COFFEE)
 
 
 def main():
-    canvas = Canvas(W, W)
-    draw_scene(canvas)
-    png = validate(encode_png(canvas.downsample()))
-    output_path = os.environ.get("OUTPUT_PATH", "/output/entry.png")
-    parent = os.path.dirname(os.path.abspath(output_path))
-    os.makedirs(parent, exist_ok=True)
-    with open(output_path, "wb") as handle:
-        handle.write(png)
-    print(f"wrote {output_path}: {SIZE}x{SIZE} PNG, {len(png)} bytes")
-    return 0
+    c = Canvas()
+    draw_room(c)
+    draw_spill(c)
+    draw_mug(c)
+    draw_cat(c)
+    draw_trail(c)
+    path = os.environ.get("OUTPUT_PATH", "/output/entry.png")
+    size = c.save(path)
+    print(f"wrote {path} {W}x{H} {size} bytes")
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()
